@@ -25,6 +25,8 @@ v2026.07.2. The plugin stays switched off on non-PocketBook devices.
   the finished flag, and the place PBReader opens at.
 - Registers new books from internal storage with the PocketBook library so
   downloads appear in the native library.
+- Mirrors unread, reading, and finished states from KOReader sidecars,
+  including progress saved by BookOrbit when downloading books.
 - Offers PBReader's position when it's newer than KOReader's.
 - Optionally hides finished books from the home screen, or takes them out of
   a collection such as a to-read list.

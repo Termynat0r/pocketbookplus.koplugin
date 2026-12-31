@@ -78,18 +78,34 @@ local function mirrorStatus(db, id, profile, sidecar, modified, hide_finished)
     end
     local summary = doc:readSetting("summary")
     local status = type(summary) == "table" and summary.status
+    local downloaded
+    if not status and (tonumber(doc:readSetting("percent_finished")) or 0) <= 0 then
+        local saved = doc:readSetting("bookorbit_download_status")
+        if type(saved) == "table" and STATUSES[saved.status] then
+            downloaded = saved
+            status = saved.status
+        end
+    end
     if not STATUSES[status] then return true end
 
     local row = db:readRow(id, profile)
     if db.errors > 0 then return false end
+    if downloaded and not row and status == "new" then return true end
     row = row or {}
     if modified < math.max(row.position_ts or 0, row.completed_ts or 0) then return true end
+    local remote_time = downloaded and tonumber(downloaded.changed_at) or 0
+    if downloaded and (row.position or row.completed == 1 or (row.npage or 0) > 0) then
+        local native_time = math.max(row.position_ts or 0, row.completed_ts or 0, row.opentime or 0)
+        if remote_time == 0 or remote_time < native_time then return true end
+    end
 
     local data = { completed = status == "complete" and 1 or 0 }
     if status == "new" then
         data.cpage, data.npage, data.opentime = 0, 0, 0
     else
         local catalog_percent = LibraryFiles.catalogProgress(doc, status)
+        local downloaded_percent = downloaded and tonumber(downloaded.percent)
+        if downloaded_percent then catalog_percent = downloaded_percent / 100 end
         local percent = catalog_percent or tonumber(doc:readSetting("percent_finished"))
         local last = doc:readSetting("pocketbookplus_sync_last")
         local has_exact_page = not catalog_percent and last and last.ts == row.position_ts and (row.npage or 0) > 0
@@ -104,7 +120,7 @@ local function mirrorStatus(db, id, profile, sidecar, modified, hide_finished)
             data.cpage = math.min(data.npage - 1, math.floor(data.npage * math.max(0, percent)))
         end
         data.opentime = data.completed == 1 and hide_finished and 0
-            or ((row.opentime or 0) > 0 and row.opentime or modified)
+            or ((row.opentime or 0) > 0 and row.opentime or (remote_time > 0 and remote_time or modified))
     end
 
     if data.completed == row.completed and data.cpage == row.cpage
