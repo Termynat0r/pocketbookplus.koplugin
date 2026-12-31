@@ -339,20 +339,50 @@ local function applyAll(on)
 end
 
 -------------------------------------------------------------------------------
--- PocketBook dark mode follows KOReader's night mode
+-- PocketBook and KOReader dark mode
 -------------------------------------------------------------------------------
 
 -- The firmware's dark mode sets both keys together.
 local DARK_KEYS = { "night_mode", "screen_mode_inverted" }
+local APP_CAPABILITY_SUPPORT_SCREEN_INVERSION = 1
+local dark_inkview, native_dark_renderer
 
 local function isDarkLinkEnabled() return readBool(DARK_LINK_KEY, true) end
 
 -- The firmware reads global.cfg only at start-up, so the running system is
 -- switched through InkView as well (iv2sh can read this mode but not set it).
 local function inkview()
-    local ffi = require("ffi")
-    pcall(ffi.cdef, "void IvSetScreenModeInversion(int); int IvGetScreenModeInversion(void);")
-    return ffi.load("inkview")
+    if not dark_inkview then
+        local ffi = require("ffi")
+        ffi.cdef[[
+            void IvSetScreenModeInversion(int);
+            int IvGetScreenModeInversion(void);
+            void IvSetAppCapability(int);
+        ]]
+        dark_inkview = ffi.load("inkview")
+    end
+    return dark_inkview
+end
+
+local function enableNativeDarkRenderer()
+    if native_dark_renderer or Device.model ~= "PB5084" or not isDarkLinkEnabled() then return end
+    local ok, err = pcall(function()
+        local iv = inkview()
+        -- Both directions of the live link must be available before opting in
+        -- to inversion of the entire InkView task, including its status bar.
+        assert(iv.IvGetScreenModeInversion and iv.IvSetScreenModeInversion)
+        iv.IvSetAppCapability(APP_CAPABILITY_SUPPORT_SCREEN_INVERSION)
+    end)
+    if not ok then
+        logger.warn("PocketBookPlus fixes: firmware dark rendering unavailable", err)
+        return
+    end
+    native_dark_renderer = true
+    local screen = Device.screen
+    screen.bb:setInverse(0)
+    if screen.full_bb then screen.full_bb:setInverse(0) end
+    logger.info("PocketBookPlus fixes: using firmware dark rendering")
+    UIManager:setDirty("all", "full")
 end
 
 local function setFirmwareInversion(on)
@@ -366,12 +396,17 @@ end
 
 local function firmwareDark()
     local ok, v = pcall(function() return inkview().IvGetScreenModeInversion() end)
-    if ok then return v ~= 0 end
+    if ok and (v == 0 or v == 1) then return v == 1 end
     return require("pocketbookplus/pbconfig").get("screen_mode_inverted") == "1"
 end
 
+local function shouldLinkDarkMode()
+    -- InkView's app capability stays in effect for the life of this task.
+    return native_dark_renderer or (active and isDarkLinkEnabled())
+end
+
 local function syncDarkMode(reason)
-    if not (active and isDarkLinkEnabled()) then return end
+    if not shouldLinkDarkMode() then return end
     local PBConfig = require("pocketbookplus/pbconfig")
     local night = Device.screen.night_mode and true or false
     local want = night and "1" or "0"
@@ -383,9 +418,15 @@ local function syncDarkMode(reason)
             changed = changed or ok
         end
     end
-    if changed then
+    local live_changed = firmwareDark() ~= night
+    if live_changed or (changed and not native_dark_renderer) then
         setFirmwareInversion(night)
+    end
+    if changed then
         PBConfig.reloadTaskmgr()
+    end
+    if live_changed then UIManager:setDirty("all", "full") end
+    if changed or live_changed then
         logger.info("PocketBookPlus fixes: dark mode synced (" .. reason .. ")")
         -- The lock screen module redraws its image for the new mode.
         UIManager:broadcastEvent(require("ui/event"):new("PocketBookDarkMode", night))
@@ -396,7 +437,7 @@ end
 -- back to the front, it takes the firmware's dark mode. The toggle hook below
 -- then finds both sides equal and writes nothing.
 local function adoptFirmwareDarkMode(reason)
-    if not (active and isDarkLinkEnabled()) then return end
+    if not shouldLinkDarkMode() then return end
     local dark = firmwareDark()
     if dark == (Device.screen.night_mode and true or false) then return end
     logger.info("PocketBookPlus fixes: night mode follows firmware (" .. reason .. ") ->", dark)
@@ -410,8 +451,13 @@ local function hookScreenNightMode()
     local screen = Device.screen
     if not screen or screen._pbplus_night_hook or type(screen.toggleNightMode) ~= "function" then return end
     local orig = screen.toggleNightMode
-    screen.toggleNightMode = function(...)
-        local result = orig(...)
+    screen.toggleNightMode = function(self, ...)
+        local result
+        if native_dark_renderer then
+            self.night_mode = not self.night_mode
+        else
+            result = orig(self, ...)
+        end
         UIManager:nextTick(syncDarkMode, "night mode")
         return result
     end
@@ -422,6 +468,7 @@ function Fixes.init(ctx)
     settings = ctx.registry.settings
     applyAll(true)
     patchBatteryStatTitle()
+    enableNativeDarkRenderer()
     hookScreenNightMode()
     UIManager:nextTick(adoptFirmwareDarkMode, "start")
     if orientationSupported() then
@@ -435,6 +482,11 @@ end
 function Fixes.onToggle(ctx, on)
     settings = ctx.registry.settings
     applyAll(on)
+    if on then
+        enableNativeDarkRenderer()
+        hookScreenNightMode()
+        UIManager:nextTick(adoptFirmwareDarkMode, "setting")
+    end
 end
 
 -- PocketBookPowerD's own orientation sync runs after the Resume broadcast.
@@ -490,7 +542,8 @@ On PocketBook, set the firmware's Home short-press action to "none" so the press
     end
     table.insert(items, {
         text = _("Link night mode with PocketBook dark mode"),
-        help_text = _([[Switching KOReader's night mode also switches the PocketBook's own dark mode, so the lock screen and firmware screens match. The PocketBook's setting wins: when KOReader starts or wakes, it takes the firmware's dark mode.]]),
+        help_text = Device.model == "PB5084" and _([[Synchronizes night mode with PocketBook. InkView applies the dark mode to the whole screen, including the native status bar. Restart KOReader after changing this setting.]])
+            or _([[Switching KOReader's night mode also switches the PocketBook's own dark mode, so the lock screen and firmware screens match. When KOReader starts or wakes, it takes the firmware's dark mode.]]),
         checked_func = isDarkLinkEnabled,
         callback = function()
             settings:save(DARK_LINK_KEY, not isDarkLinkEnabled())

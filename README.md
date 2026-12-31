@@ -46,6 +46,9 @@ v2026.07.2. The plugin stays switched off on non-PocketBook devices.
 - **Upside-down start:** KOReader starts the right way up.
 - **Night mode** is linked with PocketBook's dark mode: switching one
   switches the other, and the PocketBook's setting wins on start and wake.
+  With the link enabled on the PocketBook Q, InkView renders the entire
+  screen in dark mode, including the native status bar. Restart KOReader
+  after changing the link to switch the rendering mode.
 - Tapping the **battery statistics** title closes it.
 
 ### Quick setup
