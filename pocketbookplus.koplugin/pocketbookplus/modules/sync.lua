@@ -24,6 +24,7 @@ local T = require("ffi/util").template
 
 local EpubCfi = require("pocketbookplus/sync/epubcfi")
 local LibraryDB = require("pocketbookplus/sync/librarydb")
+local LibraryFiles = require("pocketbookplus/sync/libraryfiles")
 
 local LAST_KEY = "pocketbookplus_sync_last" -- doc_settings: { ts=, position= } last written or acknowledged
 local OFFER_KEY = "sync.offer_newer"
@@ -54,7 +55,7 @@ end
 function State:reset()
     self.ready = false
     self.codec = nil
-    self.book = nil       -- { id=, profile= } or false when the library has no row
+    self.book = nil       -- { id=, profile= }
     self.last = nil
     self.status = nil
     self.offered_ts = nil
@@ -78,13 +79,11 @@ function State:isActive()
 end
 
 function State:bookRow()
-    if self.book ~= nil then return self.book or nil end
+    if self.book then return self.book end
     local folder, file = util.splitFilePathName(self.ui.document.file)
     folder = folder:gsub("/+$", "")
     local id = db:bookId(folder, file)
     if not id then
-        logger.info("PocketBookPlus sync: not in the PocketBook library:", folder .. "/" .. file)
-        self.book = false
         return nil
     end
     self.book = { id = id, profile = db:profileId() }
@@ -152,18 +151,37 @@ function State:collect()
         total = doc:getPageCount()
     end
     if not total or total < 1 then return nil end
-    local summary = self.ui.doc_settings:readSetting("summary")
-    local completed = (summary and summary.status == "complete") or page >= total
+    local doc_settings = self.ui.doc_settings
+    local summary = doc_settings:readSetting("summary")
+    local status = summary and summary.status
+    local catalog_percent = LibraryFiles.catalogProgress(doc_settings, status)
+    if status == "new" and not catalog_percent and page > 1 then
+        status = "reading"
+        summary.status = status
+        doc_settings:saveSetting("summary", summary)
+    end
+    local completed = status == "complete" or (not status and page >= total)
     local now = os.time()
-    local position, exact, note = self:positionFromXPointer(xp)
+    local position, exact, note
+    local cpage = math.max(page - 1, 0)
+    if status == "new" then
+        cpage, total = 0, 0
+    else
+        position, exact, note = self:positionFromXPointer(xp)
+        if completed then
+            cpage = total - 1
+        elseif catalog_percent then
+            cpage = math.min(total - 1, math.floor(total * math.max(0, catalog_percent)))
+        end
+    end
     return {
         xpointer = xp,
-        cpage = math.max(page - 1, 0), -- the column is 0-based
+        cpage = cpage, -- the column is 0-based
         npage = total,
         completed = completed and 1 or 0,
         -- The home screen lists recent books by opentime, so 0 drops a
         -- finished book from it while keeping it in the library.
-        opentime = (completed and self.settings:read(HIDE_KEY)) and 0 or now,
+        opentime = ((total == 0) or (completed and self.settings:read(HIDE_KEY))) and 0 or now,
         position = position,
         position_ts = position and now or nil,
         exact = exact,
@@ -176,16 +194,15 @@ function State:sync(source, force)
     local data = self:collect()
     if not data then return false, _("No position to write.") end
     if not force and self.last and self.last.xpointer == data.xpointer
-        and self.last.completed == data.completed then
+        and self.last.completed == data.completed and self.last.cpage == data.cpage
+        and self.last.npage == data.npage then
         return true, _("Nothing changed since the last write.")
     end
     local book = self:bookRow()
     if not book then return false, _("This book is not in the PocketBook library.") end
     if not self.backup_checked then
+        if not db:backupOnce() then return false, _("Could not back up the library database.") end
         self.backup_checked = true
-        if not db:backupOnce() then
-            logger.warn("PocketBookPlus sync: could not back up the library database; writing anyway")
-        end
     end
     if not db:writeRow(book.id, book.profile, data) then
         self.status = _("Last write failed; see crash.log.")
@@ -288,10 +305,13 @@ function State:statusText()
         table.insert(lines, _("No book open."))
     elseif not self:isEpub() then
         table.insert(lines, _("Not an EPUB: positions are written for EPUBs only."))
-    elseif self.book == false then
-        table.insert(lines, _("This book is not in the PocketBook library."))
-    elseif self.book then
-        table.insert(lines, T(_("Library book id %1, profile %2."), self.book.id, self.book.profile))
+    else
+        local book = self:bookRow()
+        if book then
+            table.insert(lines, T(_("Library book id %1, profile %2."), book.id, book.profile))
+        else
+            table.insert(lines, _("This book is not in the PocketBook library."))
+        end
     end
     if self.last then
         table.insert(lines, T(_("Last write: page %1 of %2, %3"), self.last.cpage + 1, self.last.npage,
@@ -316,6 +336,23 @@ local function state(ctx)
     return ctx._pbplus_sync
 end
 
+function Sync.init(ctx)
+    local s = state(ctx)
+    LibraryFiles.start(ctx, db, function() return s.settings:read(HIDE_KEY) == true end)
+end
+
+function Sync.onToggle(ctx, enabled)
+    if enabled then
+        Sync.init(ctx)
+        if ctx.ui.document then Sync.onReaderReady(ctx) end
+    end
+end
+
+function Sync.onPocketBookLibraryChanged(ctx, path, download_complete)
+    if not download_complete and ctx.ui.document and ctx.ui.document.file == path then state(ctx):sync("catalog") end
+    LibraryFiles.request(path, download_complete)
+end
+
 function Sync.onReaderReady(ctx)
     local s = state(ctx)
     s:reset()
@@ -336,6 +373,7 @@ function Sync.onSuspend(ctx)
 end
 
 function Sync.onResume(ctx)
+    LibraryFiles.request()
     local s = state(ctx)
     if s:isActive() then
         UIManager:scheduleIn(1, function()
@@ -354,6 +392,14 @@ end
 function Sync.menuItems(ctx)
     local s = state(ctx)
     return {
+        {
+            text = _("Scan for new books and sync statuses"),
+            enabled_func = function() return s.settings:read("sync.enabled") ~= false end,
+            callback = function()
+                LibraryFiles.request()
+                UIManager:show(InfoMessage:new{ text = _("PocketBook library scan scheduled."), timeout = 2 })
+            end,
+        },
         {
             text = _("Offer a newer PBReader position when opening"),
             help_text = _("When PBReader saved a position after this plugin's last write, ask whether to go there."),

@@ -159,19 +159,43 @@ end
 --- @param folder string directory without trailing slash
 --- @param filename string
 function LibraryDB:bookId(folder, filename)
-    local frow = self:_row("SELECT id FROM folders WHERE name = ? LIMIT 1", folder)
-    if not frow or not frow[1] then return nil end
-    local brow = self:_row("SELECT book_id FROM files WHERE folder_id = ? AND filename = ? LIMIT 1",
-        frow[1], filename)
-    if not brow or not brow[1] then return nil end
-    return num(brow[1])
+    local row = self:_row([[
+        SELECT f.book_id FROM files f JOIN folders d ON d.id = f.folder_id
+        JOIN storages s ON s.id = f.storageid
+        WHERE s.type = 1 AND rtrim(d.name, '/') = ? AND f.filename = ?
+    ]], folder, filename)
+    return row and num(row[1])
+end
+
+function LibraryDB:indexedPaths()
+    local conn = self:open()
+    if not conn then return nil end
+    local stmt
+    local paths = {}
+    local ok, err = pcall(function()
+        stmt = conn:prepare([[
+            SELECT rtrim(d.name, '/') || '/' || f.filename, f.book_id
+            FROM files f JOIN folders d ON d.id = f.folder_id
+            JOIN storages s ON s.id = f.storageid WHERE s.type = 1
+        ]])
+        for row in stmt:rows() do
+            paths[row[1]] = num(row[2])
+        end
+    end)
+    if stmt then stmt:close() end
+    if not ok then
+        self:_fail("listing", err)
+        return nil
+    end
+    self.errors = 0
+    return paths
 end
 
 --- The books_settings row for a book, or nil when there is none.
 --- @return table|nil { position=, position_ts=, cpage=, npage=, opentime=, completed=, favorite= }
 function LibraryDB:readRow(book_id, profile_id)
     local row = self:_row([[
-        SELECT position, position_ts, cpage, npage, opentime, completed, favorite
+        SELECT position, position_ts, cpage, npage, opentime, completed, favorite, completed_ts
         FROM books_settings WHERE bookid = ? AND profileid = ? LIMIT 1
     ]], book_id, profile_id)
     if not row then return nil end
@@ -183,6 +207,7 @@ function LibraryDB:readRow(book_id, profile_id)
         opentime = num(row[5]),
         completed = num(row[6]),
         favorite = num(row[7]),
+        completed_ts = num(row[8]),
     }
 end
 
@@ -190,7 +215,7 @@ end
 --- @param data table { cpage= (0-based), npage=, completed= 0/1, opentime=,
 ---   position= (full "pbr:/webkit?##epubcfi(...)" string) or nil, position_ts= or nil }
 --- @return boolean success
-function LibraryDB:writeRow(book_id, profile_id, data)
+function LibraryDB:writeRow(book_id, profile_id, data, not_newer_than)
     local conn = self:open()
     if not conn then return false end
     local ffi = require("ffi")
@@ -202,6 +227,8 @@ function LibraryDB:writeRow(book_id, profile_id, data)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(bookid, profileid) DO UPDATE SET
                 cpage = excluded.cpage, npage = excluded.npage, completed = excluded.completed,
+                completed_ts = CASE WHEN books_settings.completed IS NOT excluded.completed
+                    THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE books_settings.completed_ts END,
                 opentime = excluded.opentime, position = excluded.position, position_ts = excluded.position_ts
         ]]
         args = { I(book_id), I(profile_id), I(data.cpage), I(data.npage), I(data.completed),
@@ -212,15 +239,26 @@ function LibraryDB:writeRow(book_id, profile_id, data)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(bookid, profileid) DO UPDATE SET
                 cpage = excluded.cpage, npage = excluded.npage, completed = excluded.completed,
+                completed_ts = CASE WHEN books_settings.completed IS NOT excluded.completed
+                    THEN CAST(strftime('%s', 'now') AS INTEGER) ELSE books_settings.completed_ts END,
                 opentime = excluded.opentime
         ]]
         args = { I(book_id), I(profile_id), I(data.cpage), I(data.npage), I(data.completed), I(data.opentime) }
     end
+    if not_newer_than then
+        sql = sql .. [[
+            WHERE coalesce(books_settings.position_ts, 0) <= ?
+              AND coalesce(books_settings.completed_ts, 0) <= ?
+        ]]
+        args[#args + 1] = I(not_newer_than)
+        args[#args + 1] = I(not_newer_than)
+    end
+    local stmt
     local ok, err = pcall(function()
-        local stmt = conn:prepare(sql)
+        stmt = conn:prepare(sql)
         stmt:reset():bind(unpack(args)):step()
-        stmt:close()
     end)
+    if stmt then stmt:close() end
     if not ok then
         self:_fail("write", err)
         return false
