@@ -63,6 +63,12 @@ file" message, keep the screen while the first book loads, and hide the
 frontlight, Wi-Fi and SSH pop-ups. Patches take effect after restarting
 KOReader.
 
+On the PocketBook Q (PB5084), the first automatic Wi-Fi connection runs
+in the background when the Wi-Fi and SSH pop-up patch is enabled. If it
+fails, KOReader retries in the foreground with the firmware hourglass.
+On KOReader builds with the `NetworkMgr.pocketbookConnect` hook, that
+foreground retry attempts a saved connection before opening the picker.
+
 ### PocketBook-style dialogs
 Restyles KOReader's messages and dialogs to match the PocketBook firmware.
 Experimental and off by default.

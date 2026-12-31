@@ -45,7 +45,7 @@ local PATCHES = {
     {
         name = "disable-wifi-notifications",
         text = _("Hide Wi-Fi and SSH pop-ups"),
-        help = _("Hides \"Connecting to…\", \"Scanning for networks…\" and similar messages, and the SSH server's started and stopped messages. The PocketBook hourglass indicates that the device is busy connecting. Questions, connection errors and the SSH shutdown warning are still shown. The SSH address stays under Network → Network info."),
+        help = _("Hides \"Connecting to…\", \"Scanning for networks…\" and similar messages, and the SSH server's started and stopped messages. On PocketBook Q, the first automatic Wi-Fi connection can run in the background. The PocketBook hourglass appears whenever a connection blocks the reader. Questions, connection errors and the SSH shutdown warning are still shown. The SSH address stays under Network → Network info."),
     },
 }
 
