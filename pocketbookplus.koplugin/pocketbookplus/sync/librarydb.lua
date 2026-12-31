@@ -191,6 +191,70 @@ function LibraryDB:indexedPaths()
     return paths
 end
 
+-- Only records tied to a confirmed local path are removed. A second file
+-- (including one in cloud storage) or an account association keeps the book.
+function LibraryDB:removeDeletedFiles(paths, is_absent)
+    if #paths == 0 then return true, 0 end
+    local conn = self:open()
+    if not conn or not self:backupOnce() then return false end
+
+    local function exec(sql, ...)
+        local stmt = conn:prepare(sql)
+        local ok, row = pcall(function(...)
+            return stmt:bind(...):step()
+        end, ...)
+        stmt:close()
+        if not ok then error(row, 0) end
+        return row
+    end
+
+    local dependents = {
+        "DELETE FROM books_settings WHERE bookid = ?",
+        "DELETE FROM bookshelfs_books WHERE bookid = ?",
+        "DELETE FROM booktogenre WHERE bookid = ?",
+        "DELETE FROM social WHERE bookid = ?",
+        "DELETE FROM books_fast_hashes WHERE book_id = ?",
+    }
+
+    local started, removed
+    local ok, err = pcall(function()
+        conn:exec("BEGIN IMMEDIATE")
+        started, removed = true, 0
+        for _, path in ipairs(paths) do
+            local folder, filename = path:match("^(.*)/([^/]+)$")
+            if folder and folder ~= "/mnt/ext1" and folder:sub(1, 10) ~= "/mnt/ext1/" then folder = nil end
+            if folder and is_absent(path) then
+                local row = exec([[
+                    SELECT f.id, f.book_id FROM files f JOIN folders d ON d.id = f.folder_id
+                    JOIN storages s ON s.id = f.storageid
+                    WHERE s.type = 1 AND rtrim(d.name, '/') = ? AND f.filename = ?
+                ]], folder, filename)
+                if row then
+                    exec("DELETE FROM files WHERE id = ?", row[1])
+                    removed = removed + 1
+                    local local_orphan = exec([[
+                        SELECT id FROM books_impl WHERE id = ? AND coalesce(resource_id, '') = ''
+                          AND NOT EXISTS (SELECT 1 FROM files WHERE book_id = books_impl.id)
+                          AND NOT EXISTS (SELECT 1 FROM sync_data WHERE b_id = books_impl.id)
+                    ]], row[2])
+                    if local_orphan then
+                        for _, sql in ipairs(dependents) do exec(sql, row[2]) end
+                        exec("DELETE FROM books_impl WHERE id = ?", row[2])
+                    end
+                end
+            end
+        end
+        conn:exec("COMMIT")
+    end)
+    if not ok then
+        if started then pcall(conn.exec, conn, "ROLLBACK") end
+        self:_fail("deleting local library entries", err)
+        return false
+    end
+    self.errors = 0
+    return true, removed
+end
+
 --- The books_settings row for a book, or nil when there is none.
 --- @return table|nil { position=, position_ts=, cpage=, npage=, opentime=, completed=, favorite= }
 function LibraryDB:readRow(book_id, profile_id)

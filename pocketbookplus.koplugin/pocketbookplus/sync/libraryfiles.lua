@@ -132,10 +132,111 @@ end
 
 -- One observer per KOReader process. Reader and file manager share the state,
 -- so switching screens does not resend all paths or replay closed-book edits.
-local pending, seen, published = {}, {}, {}
+local pending, seen, published, deleted = {}, {}, {}, {}
 local current, bookReady, last_scanner
 
+local function fileAbsent(path)
+    local mode, _, code = lfs.symlinkattributes(path, "mode")
+    if mode then return false end
+    if code == 2 then return true end -- ENOENT
+    return nil -- Retry permission and I/O errors.
+end
+
+local function processDeletions()
+    if not current or not next(deleted) then return end
+    local db = current.db
+    local indexed = db:indexedPaths()
+    if not indexed then return end
+    local normalize = require("ffi/utf8proc").normalize_NFC
+    local candidates, retry = {}, {}
+
+    for path, is_folder in pairs(deleted) do
+        local absent = fileAbsent(path)
+        if absent == nil then
+            retry[path] = is_folder
+        elseif absent then
+            if not is_folder and indexed[path] then
+                candidates[path] = path
+            else
+                local normalized = normalize(path)
+                for indexed_path in pairs(indexed) do
+                    local actual = normalize(indexed_path)
+                    if (is_folder and actual:sub(1, #normalized + 1) == normalized .. "/")
+                        or (not is_folder and actual == normalized) then
+                        candidates[indexed_path] = path
+                    end
+                end
+            end
+        end
+    end
+
+    local paths = {}
+    for path in pairs(candidates) do paths[#paths + 1] = path end
+    local ok, count = db:removeDeletedFiles(paths, function(path)
+        local indexed_absent, original_absent = fileAbsent(path), fileAbsent(candidates[path])
+        if indexed_absent == nil or original_absent == nil then
+            retry[candidates[path]] = deleted[candidates[path]]
+        end
+        return indexed_absent and original_absent
+    end)
+    if ok then
+        deleted = retry
+        if count > 0 then logger.info("PocketBookPlus sync: removed missing local library files:", count) end
+    end
+end
+
+local function filesDeleted(paths)
+    if not current or current.ctx.registry.settings:read("sync.enabled") == false then return end
+    for path, is_folder in pairs(paths) do
+        if path:sub(1, #ROOT + 1) == ROOT .. "/" then
+            deleted[path] = is_folder
+        end
+    end
+    processDeletions()
+end
+
+-- Keep the file manager hooks in the plugin instead of modifying KOReader's core.
+local deletion_hooks_installed = false
+local function installDeletionHooks()
+    if deletion_hooks_installed then return end
+    local ok, FileManager = pcall(require, "apps/filemanager/filemanager")
+    if not ok or type(FileManager.deleteFile) ~= "function" or type(FileManager.deleteSelectedFiles) ~= "function" then
+        logger.warn("PocketBookPlus sync: file manager deletion hooks unavailable")
+        return
+    end
+
+    local function report(paths)
+        local reported, err = pcall(filesDeleted, paths)
+        if not reported then logger.warn("PocketBookPlus sync: could not report deleted files:", err) end
+    end
+
+    local deleteFile = FileManager.deleteFile
+    function FileManager:deleteFile(path, is_file, ...)
+        local removed = deleteFile(self, path, is_file, ...)
+        if removed then report({ [path] = not is_file }) end
+        return removed
+    end
+
+    local deleteSelectedFiles = FileManager.deleteSelectedFiles
+    function FileManager:deleteSelectedFiles(...)
+        local selected = self.selected_files
+        if not selected then return deleteSelectedFiles(self, ...) end
+        local absolute_paths = {}
+        local realpath = require("ffi/util").realpath
+        for path in pairs(selected) do absolute_paths[path] = realpath(path) end
+        local result = deleteSelectedFiles(self, ...)
+        local removed = {}
+        for path, absolute in pairs(absolute_paths) do
+            if selected[path] == nil then removed[absolute] = false end
+        end
+        if next(removed) then report(removed) end
+        return result
+    end
+    deletion_hooks_installed = true
+end
+
 local function scan()
+    processDeletions()
     local ctx, db = current.ctx, current.db
     local indexed = db:indexedPaths()
     if not indexed then return end
@@ -204,6 +305,7 @@ end
 
 function LibraryFiles.start(ctx, db, hide_finished)
     current = { ctx = ctx, db = db, hide_finished = hide_finished }
+    installDeletionHooks()
     if bookReady == nil then
         local ok, result = pcall(loadBookReady)
         bookReady = ok and result or false

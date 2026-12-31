@@ -27,6 +27,8 @@ v2026.07.2. The plugin stays switched off on non-PocketBook devices.
   downloads appear in the native library.
 - Mirrors unread, reading, and finished states from KOReader sidecars,
   including progress saved by BookOrbit when downloading books.
+- Updates the library after KOReader confirms a file or folder deletion.
+  Account-linked books and books with another file keep their metadata.
 - Offers PBReader's position when it's newer than KOReader's.
 - Optionally hides finished books from the home screen, or takes them out of
   a collection such as a to-read list.
