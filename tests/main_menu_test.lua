@@ -16,7 +16,8 @@ local Device = {
 stub("device", Device)
 stub("logger", { info = function() end, warn = function() end, dbg = function() end })
 stub("ffi/framebuffer", { DEVICE_ROTATED_UPRIGHT = 0, DEVICE_ROTATED_CLOCKWISE = 1, DEVICE_ROTATED_UPSIDE_DOWN = 2, DEVICE_ROTATED_COUNTER_CLOCKWISE = 3 })
-Device.screen = { native_rotation_mode = 0,
+Device.screen = { native_rotation_mode = 0, DEVICE_ROTATED_UPRIGHT = 0,
+    getRotationMode = function() return 0 end, setRotationMode = function() end,
     getScreenWidth = function() return 1072 end, getScreenHeight = function() return 1448 end }
 stub("pocketbookplus/pbconfig", { get = function() return nil end, set = function() return true end, reloadTaskmgr = function() os.execute() end })
 stub("libs/libkoreader-lfs", { attributes = function() return nil end, mkdir = function() return nil end, dir = function() return function() end end })
@@ -38,6 +39,7 @@ local theme_on = false
 stub("pocketbookplus/appearance/theme", { init = function() end,
     enable = function() theme_on = true end, disable = function() theme_on = false end })
 stub("ui/widget/infomessage", { new = function(_, t) return t end })
+stub("ui/geometry", { new = function(_, t) return t end })
 stub("ffi/util", { template = function(s) return s end, copyFile = function() return "stubbed" end })
 stub("datastorage", { getDataDir = function() return "/nonexistent" end, getSettingsDir = function() return "/nonexistent" end })
 stub("luasettings", { open = function() return { readSetting = function() return { { time = 0, items = { { id = 1, old = {} } } } } end, saveSetting = function() end, flush = function() end } end })

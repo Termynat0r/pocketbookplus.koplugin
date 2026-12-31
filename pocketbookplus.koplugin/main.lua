@@ -21,6 +21,7 @@ local MODULES = {
     "pocketbookplus/modules/fixes",
     "pocketbookplus/modules/setup",
     "pocketbookplus/modules/appearance",
+    "pocketbookplus/modules/statusbar",
     "pocketbookplus/modules/patches",
     "pocketbookplus/modules/reader",
 }

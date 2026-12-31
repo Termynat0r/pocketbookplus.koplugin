@@ -73,6 +73,11 @@ foreground retry attempts a saved connection before opening the picker.
 Restyles KOReader's messages and dialogs to match the PocketBook firmware.
 Experimental and off by default.
 
+### Native status bar
+Shows the InkView status bar in upright portrait orientation. Use **Test
+for 45 seconds** for a preview or **Enabled** to keep it on. The feature
+is experimental and off by default.
+
 ## Install
 1. Download `pocketbookplus.koplugin-<version>.zip` from the
    [latest release](https://github.com/sabrina553/pocketbookplus.koplugin/releases/latest).
