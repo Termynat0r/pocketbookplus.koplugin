@@ -84,7 +84,7 @@ end
 
 -- KOReader events forwarded to modules.
 for _i, ev in ipairs({ "onSuspend", "onResume", "onPageUpdate", "onReaderReady", "onCloseDocument", "onSaveSettings", "onPowerOff", "onReboot",
-        "onToggleNightMode", "onSetNightMode", "onPocketBookDarkMode", "onPocketBookLibraryChanged" }) do
+        "onToggleNightMode", "onSetNightMode", "onPocketBookDarkMode", "onPocketBookLibraryChanged", "onNetworkConnected", "onNetworkDisconnected" }) do
     PocketBookPlus[ev] = function(self, ...)
         self.registry:dispatch(ev, self, logError, ...)
     end

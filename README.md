@@ -77,6 +77,8 @@ Experimental and off by default.
 Shows the InkView status bar in upright portrait orientation. Use **Test
 for 45 seconds** for a preview or **Enabled** to keep it on. The feature
 is experimental and off by default.
+The PocketBook Q refreshes the panel placement after launch and after
+Wi-Fi connects or disconnects.
 
 ## Install
 1. Download `pocketbookplus.koplugin-<version>.zip` from the

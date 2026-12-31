@@ -16,6 +16,9 @@ local ENABLED_KEY = "statusbar.enabled"
 local STARTING_KEY = "statusbar.starting"
 local PANEL_ENABLED = 2 -- InkView PANEL_FLAGS
 local PREVIEW_SECONDS = 45
+local PLACEMENT_RETRY_SECONDS = 0.35
+local PLACEMENT_ATTEMPTS = 5
+local WIFI_PANEL_SETTLE_SECONDS = 0.8
 
 local screen = Device.screen
 local iv, owner, active, preview
@@ -34,6 +37,9 @@ local function inkview()
             int GetPanelType(void);
             int PanelHeight(void);
             int DrawPanel(const void *icon, const char *text, const char *title, int percent);
+            void GetActiveTask(int *task, int *subtask);
+            int SetActiveTask(int task, int subtask);
+            int GetThemeInt(const char *name, int deflt);
         ]]
         local lib = ffi.load("inkview")
         -- Resolve every symbol before touching the firmware panel.
@@ -45,6 +51,12 @@ local function inkview()
             framebuffer = lib.GetTaskFramebuffer,
             task = lib.GetCurrentTask,
         }
+        if Device.model == "PB5084" then
+            local ok, get_active, set_active = pcall(function() return lib.GetActiveTask, lib.SetActiveTask end)
+            if ok then iv.get_active, iv.set_active = get_active, set_active end
+            local has_theme, theme = pcall(function() return lib.GetThemeInt end)
+            if has_theme then iv.theme = theme end
+        end
     end
     return iv
 end
@@ -65,10 +77,46 @@ local function relayout()
     UIManager:setDirty("all", "full")
 end
 
+-- InkView stores the panel at the end of the task framebuffer. The firmware
+-- applies the Line theme's screen offset when presenting the foreground task.
+-- On the Q, re-present our own task after the initial window has been painted.
+local function refreshPlacement(saved, attempts, reason)
+    if saved ~= active or not owner then return end
+    local api = saved.api
+    local info = require("ffi").new("int[2]", -1, -1)
+    api.get_active(info, info + 1)
+    local task = tonumber(api.task())
+    if task ~= info[0] or info[1] < 0 then
+        if attempts > 1 then
+            UIManager:scheduleIn(PLACEMENT_RETRY_SECONDS, refreshPlacement, saved, attempts - 1, reason)
+        else
+            saved.placement_refreshed = nil
+            logger.info("PocketBookPlus status bar: placement refresh deferred to next foreground")
+        end
+        return
+    end
+
+    api.set(PANEL_ENABLED)
+    local result = api.set_active(task, info[1])
+    saved.placement_refreshed = true
+    logger.info("PocketBookPlus status bar: refreshed foreground placement", reason, "task", task, "subtask", info[1],
+        "theme position", api.theme and tonumber(api.theme("panel_position", -1)) or "unavailable", "result", tonumber(result))
+    UIManager:setDirty("all", "full")
+end
+jit.off(refreshPlacement)
+
+local function schedulePlacement(delay, reason)
+    if not active or not active.api.get_active then return end
+    active.placement_refreshed = false
+    UIManager:unschedule(refreshPlacement)
+    UIManager:scheduleIn(delay, refreshPlacement, active, PLACEMENT_ATTEMPTS, reason)
+end
+
 local function stop(redraw)
     if not active then return end
     local saved = active
     active = nil
+    UIManager:unschedule(refreshPlacement)
     screen.refreshFullImp = saved.refreshFullImp
     screen.bb, screen.full_bb, screen.viewport = saved.bb, nil, nil
     saved.api.set(saved.panel_type)
@@ -176,6 +224,7 @@ reconcile = function()
         if not preview then settings:save(STARTING_KEY, true) end
         start()
         UIManager:forceRePaint()
+        schedulePlacement(PLACEMENT_RETRY_SECONDS, "startup")
         if not preview then settings:save(STARTING_KEY, nil) end
     end)
     if not ok then reportFailure(settings, err) end
@@ -185,6 +234,13 @@ local function use(ctx)
     owner = ctx
     if original_rotate then return end
     original_rotate = screen.setRotationMode
+    local exit = Device.exit
+    if Device.model == "PB5084" and type(exit) == "function" then
+        function Device:exit(...)
+            stop(false)
+            return exit(self, ...)
+        end
+    end
     function screen:setRotationMode(mode, ...)
         local changed = mode ~= nil and mode ~= self:getRotationMode()
         local was_active = changed and active ~= nil
@@ -227,7 +283,22 @@ function StatusBar.onReaderReady()
     UIManager:nextTick(reconcile)
 end
 
-StatusBar.onResume = StatusBar.onReaderReady
+function StatusBar.onResume()
+    StatusBar.onReaderReady()
+    if active and active.placement_refreshed == nil then
+        schedulePlacement(PLACEMENT_RETRY_SECONDS, "resume")
+    end
+end
+
+-- The Q's firmware updates the Wi-Fi icon independently of KOReader. Restore
+-- the foreground placement after that update has had a chance to finish.
+function StatusBar.onNetworkConnected()
+    schedulePlacement(WIFI_PANEL_SETTLE_SECONDS, "Wi-Fi connected")
+end
+
+function StatusBar.onNetworkDisconnected()
+    schedulePlacement(WIFI_PANEL_SETTLE_SECONDS, "Wi-Fi disconnected")
+end
 
 function StatusBar.onPowerOff()
     stop(false)
