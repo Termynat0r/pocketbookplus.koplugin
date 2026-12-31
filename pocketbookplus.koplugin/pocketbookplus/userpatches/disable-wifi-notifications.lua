@@ -58,18 +58,55 @@ end
 -- Connect silently to a known network before allowing interactive setup.
 if Device:isPocketBook() then
     local ffi = require("ffi")
-    pcall(ffi.cdef, "int NetConnectSilent(const char *name);")
-    pcall(ffi.cdef, "int NetConnect2(const char *name, int showHourglass);")
+    ffi.cdef[[
+        int NetConnectSilent(const char *name);
+        int NetConnect2(const char *name, int showHourglass);
+        void ShowHourglassForce(void);
+        void ShowHourglass(void);
+        void HideHourglass(void);
+    ]]
+    local loaded, inkview = pcall(ffi.load, "inkview")
     local function getInkViewFunction(name)
-        return ffi.load("inkview")[name]
+        if not loaded then return end
+        local ok, fn = pcall(function() return inkview[name] end)
+        if ok then return fn end
     end
-    local has_silent, silent = pcall(getInkViewFunction, "NetConnectSilent")
-    local has_connect, connect = pcall(getInkViewFunction, "NetConnect2")
-    if has_silent or has_connect then
+    local silent = getInkViewFunction("NetConnectSilent")
+    local connect = getInkViewFunction("NetConnect2")
+    if silent or connect then
         local NetworkMgr = require("ui/network/manager")
+        local show_hourglass = getInkViewFunction("ShowHourglassForce") or getInkViewFunction("ShowHourglass")
+        local hide_hourglass = getInkViewFunction("HideHourglass")
+        -- Both powering on the radio and associating can block the main loop.
+        -- Draw the native hourglass before either call, and dismiss it before
+        -- returning control to KOReader or invoking its completion callback.
+        local turn_on = NetworkMgr.turnOnWifi
+        local own_hourglass = show_hourglass and hide_hourglass and type(turn_on) == "function"
+        if own_hourglass then
+            function NetworkMgr:turnOnWifi(complete, ...)
+                local shown, err = pcall(show_hourglass)
+                if not shown then logger.warn("PocketBookPlus patch: could not show the Wi-Fi hourglass", err) end
+                local function dismiss()
+                    if not shown then return end
+                    shown = false
+                    local ok, hide_err = pcall(hide_hourglass)
+                    if not ok then logger.warn("PocketBookPlus patch: could not hide the Wi-Fi hourglass", hide_err) end
+                end
+                local function on_complete(...)
+                    dismiss()
+                    return complete(...)
+                end
+                local ok, result = pcall(turn_on, self, complete and on_complete or nil, ...)
+                dismiss()
+                if not ok then error(result, 0) end
+                return result
+            end
+            jit.off(NetworkMgr.turnOnWifi, true)
+            logger.info("PocketBookPlus patch: native hourglass enabled during Wi-Fi connection")
+        end
         NetworkMgr.pocketbookConnect = function()
-            if has_silent and silent(nil) == 0 then return true end
-            if has_connect then return connect(nil, 0) == 0 end
+            if silent and silent(nil) == 0 then return true end
+            if connect then return connect(nil, own_hourglass and 0 or 1) == 0 end
         end
     else
         logger.warn("PocketBookPlus patch: native silent Wi-Fi functions unavailable")
