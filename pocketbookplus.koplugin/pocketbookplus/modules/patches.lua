@@ -1,8 +1,8 @@
 --[[--
 Patches: KOReader user patches the plugin installs into koreader/patches/.
 
-Each toggle copies a patch from pocketbookplus/userpatches/ to
-patches/2-pbplus-<name>.lua, or renames it to .lua.disabled when turned off.
+Enabled options install a patch from pocketbookplus/userpatches/ into
+patches/2-pbplus-<name>.lua. Wi-Fi options share one patch file.
 KOReader runs patches at startup, before plugins load, which is the only way
 to reach things like the "Opening file" message of the book reopened at boot.
 So every change takes effect at the next start.
@@ -12,6 +12,7 @@ the header of each file.
 --]]--
 
 local DataStorage = require("datastorage")
+local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
 local UIManager = require("ui/uimanager")
 local lfs = require("libs/libkoreader-lfs")
@@ -22,6 +23,17 @@ local Patches = {
     id = "patches",
     name = _("Patches"),
     default_enabled = true,
+}
+
+local HIDE_WIFI_NOTICES = {
+    name = "disable-wifi-notifications",
+    text = _("Hide Wi-Fi and SSH pop-ups"),
+    help = _("Hides Wi-Fi progress messages and SSH start and stop notices. Questions, connection errors and the SSH shutdown warning are still shown. The SSH address stays under Network → Network info."),
+}
+local BACKGROUND_WIFI = {
+    name = "background-wifi",
+    text = _("Connect to Wi-Fi in the background"),
+    help = _("On PocketBook Q, the first automatic Wi-Fi connection runs while you read. If it fails, KOReader retries in the foreground with the PocketBook hourglass."),
 }
 
 -- Menu order. Off by default: a patch changes KOReader's behaviour, so it
@@ -42,17 +54,21 @@ local PATCHES = {
         text = _("Hide frontlight and warmth pop-ups"),
         help = _("No \"Frontlight intensity set to…\" or \"Warmth set to…\" message when changing them by gesture. The change itself still happens."),
     },
-    {
-        name = "disable-wifi-notifications",
-        text = _("Hide Wi-Fi and SSH pop-ups"),
-        help = _("Hides \"Connecting to…\", \"Scanning for networks…\" and similar messages, and the SSH server's started and stopped messages. On PocketBook Q, the first automatic Wi-Fi connection can run in the background. The PocketBook hourglass appears whenever a connection blocks the reader. Questions, connection errors and the SSH shutdown warning are still shown. The SSH address stays under Network → Network info."),
-    },
+    HIDE_WIFI_NOTICES,
 }
 
 local settings
 
 local function key(p) return "patches." .. p.name end
 local function isOn(p) return settings:read(key(p)) == true end
+
+local function loadSettings(ctx)
+    settings = ctx.registry.settings
+    -- Preserve the old combined setting on the Q until the user chooses otherwise.
+    if Device.model == "PB5084" and settings:read(key(BACKGROUND_WIFI)) == nil then
+        settings:save(key(BACKGROUND_WIFI), isOn(HIDE_WIFI_NOTICES))
+    end
+end
 
 local function exists(path) return lfs.attributes(path, "mode") == "file" end
 
@@ -90,7 +106,7 @@ end
 
 -- Brings one patch file in line with its toggle. Also refreshes an installed
 -- copy that a plugin update has made stale. Returns false only on failure.
-local function sync(p, on)
+local function sync(p, on, preamble)
     local installed = installedPath(p)
     if not on then
         if not exists(installed) then return true end
@@ -104,6 +120,7 @@ local function sync(p, on)
         logger.warn("PocketBookPlus patches: missing source for", p.name)
         return false
     end
+    if preamble then data = preamble .. data end
     if readFile(installed) == data then return true end
     if lfs.attributes(patchDir(), "mode") ~= "directory" then lfs.mkdir(patchDir()) end
     local ok = writeFile(installed, data)
@@ -112,9 +129,19 @@ local function sync(p, on)
     return ok
 end
 
+local function syncOption(p, enabled)
+    if p == HIDE_WIFI_NOTICES or p == BACKGROUND_WIFI then
+        local hide = enabled and isOn(HIDE_WIFI_NOTICES)
+        local background = enabled and Device.model == "PB5084" and isOn(BACKGROUND_WIFI)
+        local preamble = ("local hide_wifi_notices, background_wifi = %s, %s\n"):format(tostring(hide), tostring(background))
+        return sync(HIDE_WIFI_NOTICES, hide or background, preamble)
+    end
+    return sync(p, enabled and isOn(p))
+end
+
 local function syncAll(enabled)
     for _i, p in ipairs(PATCHES) do
-        pcall(sync, p, enabled and isOn(p))
+        pcall(syncOption, p, enabled)
     end
 end
 
@@ -127,32 +154,36 @@ local function restartNotice(ok)
 end
 
 function Patches.init(ctx)
-    settings = ctx.registry.settings
+    loadSettings(ctx)
     syncAll(true)
 end
 
 function Patches.onToggle(ctx, on)
-    settings = ctx.registry.settings
+    loadSettings(ctx)
     syncAll(on)
     restartNotice(true)
 end
 
 function Patches.menuItems(ctx)
-    settings = ctx.registry.settings
+    loadSettings(ctx)
     local items = {}
-    for _i, p in ipairs(PATCHES) do
-        table.insert(items, {
+    local function addOption(p)
+        items[#items + 1] = {
             text = p.text,
             help_text = p.help .. "\n\n" .. _("Takes effect after restarting KOReader."),
             checked_func = function() return isOn(p) end,
             callback = function()
                 local on = not isOn(p)
                 settings:save(key(p), on)
-                local ok, synced = pcall(sync, p, on and ctx.registry:isEnabled(Patches))
+                local ok, synced = pcall(syncOption, p, ctx.registry:isEnabled(Patches))
                 restartNotice(ok and synced)
             end,
-        })
+        }
     end
+    for _i, p in ipairs(PATCHES) do
+        addOption(p)
+    end
+    if Device.model == "PB5084" then addOption(BACKGROUND_WIFI) end
     return items
 end
 
