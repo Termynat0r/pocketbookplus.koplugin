@@ -67,14 +67,12 @@ frontlight, Wi-Fi and SSH pop-ups. Patches take effect after restarting
 KOReader.
 
 On the PocketBook Q (PB5084), **Connect to Wi-Fi in the background** lets
-you read while the first automatic connection runs. If it fails, KOReader
-retries in the foreground with the firmware hourglass. You can show or
-hide Wi-Fi and SSH pop-ups separately. Existing installations keep their
-previous background Wi-Fi preference when upgraded.
-
-With pop-up hiding enabled on KOReader builds with the
-`NetworkMgr.pocketbookConnect` hook, the foreground attempt tries a saved
-connection before opening the picker.
+you read while KOReader connects at startup, reconnects for a sync after
+sleep, or connects when you turn on Wi-Fi in KOReader. If a background
+attempt fails, KOReader retries in the foreground with the firmware
+hourglass. Operations that need to wait synchronously for a connection
+also use that foreground path. No changes to KOReader's device code are
+required. The Wi-Fi and SSH pop-up switch works independently.
 
 ### PocketBook-style dialogs
 Restyles KOReader's messages and dialogs to match the PocketBook firmware.

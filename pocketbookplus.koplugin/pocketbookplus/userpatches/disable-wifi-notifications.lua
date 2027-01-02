@@ -81,25 +81,40 @@ C.fflush(nil)
 C._exit(ok and result == 0 and 0 or 1)
 ]=]
 
+local function getWifiTxPackets(lfs)
+    for name in lfs.dir("/sys/class/net") do
+        local path = "/sys/class/net/" .. name
+        if lfs.attributes(path .. "/wireless", "mode") == "directory" then
+            local file = io.open(path .. "/statistics/tx_packets", "r")
+            if not file then return end
+            local packets = file:read("*number")
+            file:close()
+            return packets
+        end
+    end
+end
+
 local function enableBackgroundWifi(NetworkMgr, ping)
     local ffi = require("ffi")
     require("ffi/posix_h")
     local C = ffi.C
     local ffiutil = require("ffi/util")
+    local lfs = require("libs/libkoreader-lfs")
     local time = require("ui/time")
     local POLL_SECONDS = 0.25
     local WORKER_TIMEOUT = time.s(17) -- Backup if the worker's own alarm fails.
     local ROUTE_TIMEOUT = time.s(2)
     local SIGKILL = 9
-    local first_connection, callback_request = true, false
+    local wait_with_callback -- nil outside turnOnWifiAndWaitForConnection
     local job
+    local last_tx_packets
 
     if not hide_wifi_notices then
         local show = UIManager.show
         local connecting = _("Connecting to Wi-Fi…")
         function UIManager:show(widget, ...)
-            -- Let the user dismiss this notice and turn a page with the same input.
-            if first_connection and callback_request and getmetatable(widget) == InfoMessage
+            -- Let the user turn pages while the connection notice is shown.
+            if wait_with_callback and getmetatable(widget) == InfoMessage
                 and (widget.text == connecting or widget.text == "Connecting to Wi-Fi…") then
                 widget.toast = true
                 widget.modal = false
@@ -110,17 +125,33 @@ local function enableBackgroundWifi(NetworkMgr, ping)
     end
 
     local function keepWifiAlive()
-        if NetworkMgr:isWifiOn() then
-            ping()
-            UIManager:scheduleIn(30, keepWifiAlive)
+        if not NetworkMgr:isWifiOn() then
+            if NetworkMgr:getWifiState() then
+                UIManager:broadcastEvent(require("ui/event"):new("NetworkDisconnected"))
+            end
+            return
         end
+        -- Like KOReader's PocketBook backend, let the firmware turn idle Wi-Fi off.
+        local packets = getWifiTxPackets(lfs)
+        local delta = packets and last_tx_packets and packets - last_tx_packets
+        if not delta or delta < 0 or delta > 2 then
+            ping()
+        end
+        last_tx_packets = packets
+        UIManager:scheduleIn(30, keepWifiAlive)
+    end
+
+    local function cancelAttempt(attempt)
+        if attempt.cancelled then return end
+        attempt.cancelled = true
+        if attempt.running then C.kill(attempt.pid, SIGKILL) end
     end
 
     local function cancel()
         UIManager:unschedule(keepWifiAlive)
-        if job and not job.cancelled then
-            job.cancelled = true
-            if job.running then C.kill(job.pid, SIGKILL) end
+        if job then
+            cancelAttempt(job)
+            job = nil
         end
     end
 
@@ -138,26 +169,23 @@ local function enableBackgroundWifi(NetworkMgr, ping)
         end
     end
 
-    -- This callback path is used by automatic sync. KOReader also has a
-    -- blocking goOnlineToRun path, which calls it without a callback.
+    -- goOnlineToRun calls without a callback and can block the UI scheduler.
     local wait_for_connection = NetworkMgr.turnOnWifiAndWaitForConnection
     function NetworkMgr:turnOnWifiAndWaitForConnection(callback, ...)
-        local previous = callback_request
-        callback_request = type(callback) == "function"
+        local previous = wait_with_callback
+        wait_with_callback = type(callback) == "function"
         local ok, result = pcall(wait_for_connection, self, callback, ...)
-        callback_request = previous
+        wait_with_callback = previous
         if not ok then error(result, 0) end
         return result
     end
 
     local foreground = NetworkMgr.turnOnWifi -- includes the native hourglass
     function NetworkMgr:turnOnWifi(complete, interactive, ...)
-        -- Allow only the initial automatic attempt. Once the foreground
-        -- backend runs, let it own keepalive for the rest of the session.
-        local background = first_connection and callback_request and complete and not interactive
-        first_connection = false
-        if not background then
-            cancel()
+        cancel()
+        -- The network manager supplies a completion callback when it owns
+        -- the request, including manual toggles and reconnects after sleep.
+        if not self.pending_connection or type(complete) ~= "function" or wait_with_callback == false then
             return foreground(self, complete, interactive, ...)
         end
 
@@ -179,7 +207,7 @@ local function enableBackgroundWifi(NetworkMgr, ping)
         logger.info("PocketBookPlus Wi-Fi: connecting in background", pid)
 
         local function poll()
-            if not self.pending_connection then cancel() end
+            if not self.pending_connection then cancelAttempt(attempt) end
             if attempt.running then
                 local reaped = C.waitpid(pid, status, C.WNOHANG)
                 if reaped == 0 or (reaped < 0 and ffi.errno() == C.EINTR) then
@@ -198,7 +226,7 @@ local function enableBackgroundWifi(NetworkMgr, ping)
             end
 
             if attempt.cancelled then
-                job = nil
+                if job == attempt then job = nil end
                 return
             end
             local connected = self:isConnected()
@@ -210,7 +238,10 @@ local function enableBackgroundWifi(NetworkMgr, ping)
             job = nil
             if connected then
                 logger.info("PocketBookPlus Wi-Fi: background connection ready", time.to_s(time.monotonic() - started), "s")
-                if ping then UIManager:scheduleIn(30, keepWifiAlive) end
+                if ping then
+                    last_tx_packets = getWifiTxPackets(lfs)
+                    UIManager:scheduleIn(30, keepWifiAlive)
+                end
                 complete() -- KOReader checks connectivity and broadcasts NetworkConnected.
             else
                 logger.info("PocketBookPlus Wi-Fi: background connection failed, connecting in foreground")
@@ -221,14 +252,12 @@ local function enableBackgroundWifi(NetworkMgr, ping)
     end
 end
 
--- KOReader widgets are separate from PocketBook's native InkView dialogs.
--- Connect silently to a known network before allowing interactive setup.
+-- KOReader widgets are separate from PocketBook's native InkView hourglass.
 local wants_background_wifi = background_wifi and Device.model == "PB5084"
 if Device:isPocketBook() and (hide_wifi_notices or wants_background_wifi) then
     local ffi = require("ffi")
     ffi.cdef[[
         int NetConnectSilent(const char *name);
-        int NetConnect2(const char *name, int showHourglass);
         void ShowHourglassForce(void);
         void ShowHourglass(void);
         void HideHourglass(void);
@@ -240,7 +269,6 @@ if Device:isPocketBook() and (hide_wifi_notices or wants_background_wifi) then
         if ok then return fn end
     end
     local silent = getInkViewFunction("NetConnectSilent")
-    local connect = getInkViewFunction("NetConnect2")
     local NetworkMgr = require("ui/network/manager")
     local show_hourglass = getInkViewFunction("ShowHourglassForce") or getInkViewFunction("ShowHourglass")
     local hide_hourglass = getInkViewFunction("HideHourglass")
@@ -248,8 +276,7 @@ if Device:isPocketBook() and (hide_wifi_notices or wants_background_wifi) then
     -- Draw the native hourglass before either call, and dismiss it before
     -- returning control to KOReader or invoking its completion callback.
     local turn_on = NetworkMgr.turnOnWifi
-    local own_hourglass = show_hourglass and hide_hourglass and type(turn_on) == "function"
-    if own_hourglass then
+    if show_hourglass and hide_hourglass and type(turn_on) == "function" then
         function NetworkMgr:turnOnWifi(complete, ...)
             local shown, err = pcall(show_hourglass)
             if not shown then logger.warn("PocketBookPlus patch: could not show the Wi-Fi hourglass", err) end
@@ -270,12 +297,6 @@ if Device:isPocketBook() and (hide_wifi_notices or wants_background_wifi) then
         end
         jit.off(NetworkMgr.turnOnWifi, true)
         logger.info("PocketBookPlus patch: native hourglass enabled during Wi-Fi connection")
-    end
-    if hide_wifi_notices and (silent or connect) then
-        NetworkMgr.pocketbookConnect = function()
-            if silent and silent(nil) == 0 then return true end
-            if connect then return connect(nil, own_hourglass and 0 or 1) == 0 end
-        end
     end
     if wants_background_wifi and silent then
         enableBackgroundWifi(NetworkMgr, getInkViewFunction("NetMgrPing"))

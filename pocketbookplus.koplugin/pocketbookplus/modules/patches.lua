@@ -33,7 +33,7 @@ local HIDE_WIFI_NOTICES = {
 local BACKGROUND_WIFI = {
     name = "background-wifi",
     text = _("Connect to Wi-Fi in the background"),
-    help = _("On PocketBook Q, the first automatic Wi-Fi connection runs while you read. If it fails, KOReader retries in the foreground with the PocketBook hourglass."),
+    help = _("On PocketBook Q, Wi-Fi connections can run while you read, including when a sync reconnects after sleep. If a background attempt fails, KOReader retries in the foreground with the PocketBook hourglass."),
 }
 
 -- Menu order. Off by default: a patch changes KOReader's behaviour, so it
