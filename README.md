@@ -74,6 +74,11 @@ hourglass. Operations that need to wait synchronously for a connection
 also use that foreground path. No changes to KOReader's device code are
 required. The Wi-Fi and SSH pop-up switch works independently.
 
+On the same model, **Keep Wi-Fi on while reading** keeps an existing
+connection active even on a long page. The timer stops when the reader
+goes to sleep or the book is closed. This switch is off by default and
+takes effect immediately.
+
 ### PocketBook-style dialogs
 Restyles KOReader's messages and dialogs to match the PocketBook firmware.
 Experimental and off by default.

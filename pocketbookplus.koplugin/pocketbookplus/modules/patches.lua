@@ -35,6 +35,8 @@ local BACKGROUND_WIFI = {
     text = _("Connect to Wi-Fi in the background"),
     help = _("On PocketBook Q, Wi-Fi connections can run while you read, including when a sync reconnects after sleep. If a background attempt fails, KOReader retries in the foreground with the PocketBook hourglass."),
 }
+local KEEP_WIFI_ON_KEY = "patches.keep-wifi-on-while-reading"
+local WIFI_PING_INTERVAL = 30
 
 -- Menu order. Off by default: a patch changes KOReader's behaviour, so it
 -- should be a choice.
@@ -153,6 +155,52 @@ local function restartNotice(ok)
     })
 end
 
+local wifi_reader
+
+local function pingWhileReading(network, ping)
+    if not network:isWifiOn() then return end
+    ping()
+    UIManager:scheduleIn(WIFI_PING_INTERVAL, pingWhileReading, network, ping)
+    return true
+end
+
+local function refreshWifiKeepalive(ctx)
+    UIManager:unschedule(pingWhileReading)
+    if wifi_reader ~= ctx then return end
+    local ok, ping = pcall(function() return require("ffi/inkview").NetMgrPing end)
+    if ok and ping and pingWhileReading(require("ui/network/manager"), ping) then
+        logger.info("PocketBookPlus Wi-Fi: keeping connection active while reading")
+    end
+end
+
+local function startWifiKeepalive(ctx)
+    if Device.model ~= "PB5084" or not ctx.ui or not ctx.ui.document
+        or not ctx.registry.settings:read(KEEP_WIFI_ON_KEY) then return end
+    wifi_reader = ctx
+    refreshWifiKeepalive(ctx)
+end
+
+local function stopWifiKeepalive(ctx)
+    if wifi_reader ~= ctx then return end
+    wifi_reader = nil
+    UIManager:unschedule(pingWhileReading)
+end
+
+Patches.onReaderReady = startWifiKeepalive
+Patches.onResume = startWifiKeepalive
+Patches.onSuspend = stopWifiKeepalive
+Patches.onCloseDocument = stopWifiKeepalive
+Patches.onPowerOff = stopWifiKeepalive
+Patches.onReboot = stopWifiKeepalive
+
+function Patches.onNetworkConnected(ctx)
+    if wifi_reader == ctx then refreshWifiKeepalive(ctx) end
+end
+
+function Patches.onNetworkDisconnected(ctx)
+    if wifi_reader == ctx then UIManager:unschedule(pingWhileReading) end
+end
+
 function Patches.init(ctx)
     loadSettings(ctx)
     syncAll(true)
@@ -161,6 +209,7 @@ end
 function Patches.onToggle(ctx, on)
     loadSettings(ctx)
     syncAll(on)
+    if on then startWifiKeepalive(ctx) else stopWifiKeepalive(ctx) end
     restartNotice(true)
 end
 
@@ -183,7 +232,21 @@ function Patches.menuItems(ctx)
     for _i, p in ipairs(PATCHES) do
         addOption(p)
     end
-    if Device.model == "PB5084" then addOption(BACKGROUND_WIFI) end
+    if Device.model == "PB5084" then
+        addOption(BACKGROUND_WIFI)
+        local wifi_settings = ctx.registry.settings
+        items[#items + 1] = {
+            text = _("Keep Wi-Fi on while reading"),
+            help_text = _("Keeps an existing Wi-Fi connection active while a book is open. It lets the firmware manage Wi-Fi again when you put the device to sleep or close the book. This can increase battery use."),
+            checked_func = function() return wifi_settings:read(KEEP_WIFI_ON_KEY) == true end,
+            enabled_func = function() return ctx.registry:isEnabled(Patches) end,
+            callback = function()
+                local on = wifi_settings:read(KEEP_WIFI_ON_KEY) ~= true
+                wifi_settings:save(KEEP_WIFI_ON_KEY, on)
+                if on then startWifiKeepalive(ctx) else stopWifiKeepalive(ctx) end
+            end,
+        }
+    end
     return items
 end
 
